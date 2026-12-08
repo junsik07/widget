@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">시간흐름</string>
+    <string name="day_widget_name">오늘 근무 흐름</string>
+    <string name="year_widget_name">올해 흐름</string>
+    <string name="day_widget_desc">출근부터 퇴근까지 지난 시간과 남은 시간을 한 줄로</string>
+    <string name="year_widget_desc">365일을 점으로, 올해가 얼마나 지났는지 한눈에</string>
+</resources>

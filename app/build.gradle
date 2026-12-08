@@ -1,0 +1,30 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.timeflow.widget'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.timeflow.widget'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '1.0'
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            // 개인 설치용: 디버그 키로 서명해 바로 설치 가능한 release APK를 만듭니다.
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+// 외부 라이브러리 없이 안드로이드 기본 API만 사용합니다.
