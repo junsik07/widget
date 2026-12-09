@@ -4,6 +4,10 @@ import android.app.Activity;
 import android.app.TimePickerDialog;
 import android.appwidget.AppWidgetManager;
 import android.content.ComponentName;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
@@ -27,7 +31,9 @@ public class MainActivity extends Activity {
     private static final int PREVIEW_W = 340, PREVIEW_H = 170;
 
     private ImageView dayPreview, yearPreview;
-    private TextView startValue, endValue;
+    private TextView startValue, endValue, statusText, batteryBtn, photoBtn;
+    private LinearLayout yearSeg;
+    private static final int REQ_PHOTO = 7;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable ticker = new Runnable() {
         @Override public void run() {
@@ -66,12 +72,34 @@ public class MainActivity extends Activity {
         col.addView(section("오늘 근무 흐름"));
         dayPreview = preview();
         col.addView(dayPreview);
+        col.addView(label("흐름 모양"));
+        col.addView(segmented(Renderer.STYLE_NAMES, Prefs.dayStyle(this), i -> {
+            Prefs.setDayStyle(this, i);
+            onSettingsChanged();
+        }));
         col.addView(button("홈 화면에 추가", v -> pin(DayWidgetProvider.class)));
 
         // 위젯 2
         col.addView(section("올해 흐름"));
         yearPreview = preview();
         col.addView(yearPreview);
+        col.addView(label("표시 방식"));
+        yearSeg = segmented(new String[]{"점", "사진"}, Prefs.yearStyle(this), i -> {
+            if (i == 1 && !PhotoStore.has(this)) {
+                pickPhoto();            // 사진이 없으면 먼저 고르기 (고른 뒤 사진 모드로 전환)
+                selectSeg(yearSeg, 0);
+                return;
+            }
+            Prefs.setYearStyle(this, i);
+            onSettingsChanged();
+        });
+        col.addView(yearSeg);
+        photoBtn = button("사진 고르기", v -> pickPhoto());
+        col.addView(photoBtn);
+        TextView photoHint = tv("사진에서 얼굴이나 눈에 띄는 주인공 부분을 찾아 365개 픽셀로 만들어요. "
+                + "하루가 지날 때마다 한 칸씩 색이 채워져요.", 12.5f, cSub, false);
+        photoHint.setPadding(px(4), px(8), px(4), 0);
+        col.addView(photoHint);
         col.addView(button("홈 화면에 추가", v -> pin(YearWidgetProvider.class)));
 
         // 설정
@@ -90,9 +118,21 @@ public class MainActivity extends Activity {
                 checked -> { Prefs.setWeekendOff(this, checked); onSettingsChanged(); }));
         col.addView(settings);
 
-        TextView tip = tv("· 위젯은 1분마다 갱신됩니다.\n"
+        // 자동 갱신 상태
+        col.addView(section("자동 갱신 상태"));
+        LinearLayout st = card();
+        statusText = tv("", 14, cText, false);
+        statusText.setLineSpacing(px(3), 1f);
+        statusText.setPadding(0, px(12), 0, px(4));
+        st.addView(statusText);
+        batteryBtn = button("배터리 제한 해제하기", v -> askBatteryExemption());
+        ((LinearLayout.LayoutParams) batteryBtn.getLayoutParams()).bottomMargin = px(12);
+        st.addView(batteryBtn);
+        col.addView(st);
+
+        TextView tip = tv("· 위젯은 앱을 열지 않아도 1분마다 갱신됩니다.\n"
                 + "· 위젯을 길게 눌러 크기를 조절할 수 있어요.\n"
-                + "· 갱신이 멈춘다면: 설정 > 애플리케이션 > 시간흐름 > 배터리 > '제한 없음'",
+                + "· 앱을 닫고 몇 분 뒤 다시 열어 '마지막 자동 갱신' 시각이 최근이면 정상이에요.",
                 12.5f, cSub, false);
         tip.setLineSpacing(px(4), 1f);
         tip.setPadding(px(4), px(16), px(4), 0);
@@ -109,7 +149,7 @@ public class MainActivity extends Activity {
         super.onResume();
         handler.post(ticker);
         Widgets.updateAll(this);
-        if (Widgets.count(this) > 0) TickReceiver.schedule(this);
+        TickReceiver.schedule(this);
     }
 
     @Override
@@ -119,10 +159,82 @@ public class MainActivity extends Activity {
     }
 
     // ---------------------------------------------------------------- 동작
+    private boolean batteryExempt() {
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+    }
+
+    private void askBatteryExemption() {
+        try {
+            startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + getPackageName())));
+        } catch (Exception e) {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName())));
+        }
+    }
+
+    private void refreshStatus() {
+        long last = Prefs.lastAuto(this);
+        String lastStr;
+        if (last == 0) {
+            lastStr = "아직 없음 (앱을 닫고 1~2분 기다려 보세요)";
+        } else {
+            long ago = (System.currentTimeMillis() - last) / 60_000L;
+            Calendar c = Calendar.getInstance();
+            c.setTimeInMillis(last);
+            lastStr = TimeState.hm(c.get(Calendar.HOUR_OF_DAY) * 60 + c.get(Calendar.MINUTE))
+                    + (ago <= 0 ? " (방금)" : " (" + ago + "분 전)");
+        }
+        boolean ok = batteryExempt();
+        statusText.setText("마지막 자동 갱신: " + lastStr
+                + "\n배터리 제한: " + (ok ? "해제됨 ✓" : "켜져 있음 — 위젯이 멈출 수 있어요")
+                + "\n정확한 알람: " + (TickReceiver.canExact(this) ? "사용 가능 ✓" : "사용 불가 (근사치로 갱신)"));
+        batteryBtn.setVisibility(ok ? View.GONE : View.VISIBLE);
+    }
+
+    private void pickPhoto() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("image/*");
+        try {
+            startActivityForResult(i, REQ_PHOTO);
+        } catch (Exception e) {
+            startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT).setType("image/*"), REQ_PHOTO);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != REQ_PHOTO || res != RESULT_OK || data == null || data.getData() == null) return;
+        final Uri uri = data.getData();
+        Toast.makeText(this, "사진에서 주인공을 찾는 중…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            String msg;
+            try {
+                PhotoStore.importPhoto(getApplicationContext(), uri);
+                Prefs.setYearStyle(this, 1);
+                msg = "사진을 적용했어요";
+            } catch (Exception e) {
+                msg = "사진을 불러오지 못했어요";
+            }
+            final String m = msg;
+            runOnUiThread(() -> {
+                Toast.makeText(this, m, Toast.LENGTH_SHORT).show();
+                selectSeg(yearSeg, Prefs.yearStyle(this));
+                onSettingsChanged();
+            });
+        }).start();
+    }
+
     private void refreshPreviews() {
         Calendar now = Calendar.getInstance();
         dayPreview.setImageBitmap(Renderer.day(this, PREVIEW_W, PREVIEW_H, now));
         yearPreview.setImageBitmap(Renderer.year(this, PREVIEW_W, PREVIEW_H, now));
+        refreshStatus();
+        photoBtn.setVisibility(Prefs.yearStyle(this) == 1 ? View.VISIBLE : View.GONE);
+        photoBtn.setText(PhotoStore.has(this) ? "다른 사진 고르기" : "사진 고르기");
     }
 
     private void pin(Class<?> provider) {
@@ -176,6 +288,54 @@ public class MainActivity extends Activity {
         TextView v = tv(t, 15, cText, true);
         v.setPadding(px(4), px(18), 0, px(10));
         return v;
+    }
+
+    private TextView label(String t) {
+        TextView v = tv(t, 13, cSub, false);
+        v.setPadding(px(4), px(14), 0, px(6));
+        return v;
+    }
+
+    interface OnPick { void on(int index); }
+
+    /** One UI 느낌의 분할 선택 버튼 */
+    private LinearLayout segmented(String[] names, int selected, OnPick cb) {
+        LinearLayout seg = new LinearLayout(this);
+        seg.setOrientation(LinearLayout.HORIZONTAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Renderer.isNight(this) ? 0xFF2A2B31 : 0xFFE6E8EE);
+        bg.setCornerRadius(px(22));
+        seg.setBackground(bg);
+        seg.setPadding(px(4), px(4), px(4), px(4));
+        for (int i = 0; i < names.length; i++) {
+            final int idx = i;
+            TextView t = tv(names[i], 14, cText, true);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(0, px(9), 0, px(9));
+            t.setOnClickListener(v -> {
+                selectSeg(seg, idx);
+                cb.on(idx);
+            });
+            seg.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        selectSeg(seg, selected);
+        return seg;
+    }
+
+    private void selectSeg(LinearLayout seg, int sel) {
+        for (int i = 0; i < seg.getChildCount(); i++) {
+            TextView t = (TextView) seg.getChildAt(i);
+            if (i == sel) {
+                GradientDrawable on = new GradientDrawable();
+                on.setColor(cCard);
+                on.setCornerRadius(px(18));
+                t.setBackground(on);
+                t.setTextColor(cAccent);
+            } else {
+                t.setBackground(null);
+                t.setTextColor(cSub);
+            }
+        }
     }
 
     private ImageView preview() {

@@ -10,8 +10,14 @@ abstract class BaseWidgetProvider extends AppWidgetProvider {
 
     @Override
     public void onUpdate(Context ctx, AppWidgetManager m, int[] ids) {
-        for (int id : ids) Widgets.render(ctx, m, id, isYear());
-        TickReceiver.schedule(ctx);
+        TickReceiver.schedule(ctx); // 끊긴 갱신 사슬도 여기서 다시 이어짐 (최소 30분마다 호출)
+        for (int id : ids) {
+            try {
+                Widgets.render(ctx, m, id, isYear());
+            } catch (Throwable t) {
+                android.util.Log.e("TimeFlow", "render failed", t);
+            }
+        }
     }
 
     @Override

@@ -4,10 +4,15 @@ import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.DashPathEffect;
 import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RadialGradient;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.graphics.SweepGradient;
 import android.graphics.Typeface;
 
 import java.util.Calendar;
@@ -23,6 +28,13 @@ final class Renderer {
     private static final Typeface BOLD = Typeface.create("sans-serif", Typeface.BOLD);
     private static final Typeface MEDIUM = Typeface.create("sans-serif-medium", Typeface.NORMAL);
     private static final Typeface REGULAR = Typeface.create("sans-serif", Typeface.NORMAL);
+
+    /** 근무 위젯 모양 */
+    static final int STYLE_BLOCKS = 0, STYLE_BAR = 1, STYLE_RING = 2, STYLE_SUN = 3;
+    static final String[] STYLE_NAMES = {"블록", "막대", "링", "해"};
+
+    /** 1년 위젯: 사진 모자이크 색 공급자 (cols×rows 칸의 평균색) */
+    interface CellSource { int[] cells(int cols, int rows); }
 
     // ------------------------------------------------------------------ 색상
     static final class Pal {
@@ -59,14 +71,20 @@ final class Renderer {
         float s = scale(ctx, wDp, hDp);
         Bitmap bmp = Bitmap.createBitmap(px(wDp, s), px(hDp, s), Bitmap.Config.ARGB_8888);
         TimeState.Day d = TimeState.day(now, Prefs.start(ctx), Prefs.end(ctx), Prefs.weekendOff(ctx));
-        drawDay(new Canvas(bmp), bmp.getWidth(), bmp.getHeight(), s, pal(ctx, false), d, Prefs.showLunch(ctx));
+        drawDay(new Canvas(bmp), bmp.getWidth(), bmp.getHeight(), s, pal(ctx, false), d,
+                Prefs.showLunch(ctx), Prefs.dayStyle(ctx));
         return bmp;
     }
 
     static Bitmap year(Context ctx, int wDp, int hDp, Calendar now) {
         float s = scale(ctx, wDp, hDp);
         Bitmap bmp = Bitmap.createBitmap(px(wDp, s), px(hDp, s), Bitmap.Config.ARGB_8888);
-        drawYear(new Canvas(bmp), bmp.getWidth(), bmp.getHeight(), s, pal(ctx, true), TimeState.year(now));
+        CellSource src = null;
+        if (Prefs.yearStyle(ctx) == 1 && PhotoStore.has(ctx)) {
+            final Context app = ctx.getApplicationContext();
+            src = (cols, rows) -> PhotoStore.cells(app, cols, rows);
+        }
+        drawYear(new Canvas(bmp), bmp.getWidth(), bmp.getHeight(), s, pal(ctx, true), TimeState.year(now), src);
         return bmp;
     }
 
@@ -92,11 +110,16 @@ final class Renderer {
         }
     }
 
-    static void drawDay(Canvas c, int W, int H, float s, Pal p, TimeState.Day d, boolean showLunch) {
+    static void drawDay(Canvas c, int W, int H, float s, Pal p, TimeState.Day d, boolean showLunch, int style) {
+        if (style == STYLE_RING) {
+            drawDayRing(c, W, H, s, p, d, showLunch);
+            return;
+        }
         card(c, W, H, s, p);
         Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG);
         float pad = 16 * s;
         boolean compact = H < 125 * s;
+        if (style == STYLE_SUN && compact) style = STYLE_BAR; // 납작하면 해 궤적 대신 막대
 
         // ── 머리줄: "오늘 근무" + 상태 칩
         float yLabel = pad + 12 * s;
@@ -104,15 +127,7 @@ final class Renderer {
         text(c, tp, label, pad, yLabel, 13 * s, p.sub, MEDIUM, Paint.Align.LEFT);
         float lw = tp.measureText(label);
 
-        String chip;
-        int chipColor;
-        switch (d.state) {
-            case TimeState.WORK: chip = "근무 중"; chipColor = p.a1; break;
-            case TimeState.BEFORE: chip = "출근 전"; chipColor = p.sub; break;
-            case TimeState.AFTER: chip = "퇴근"; chipColor = p.done; break;
-            default: chip = "주말"; chipColor = p.lunch; break;
-        }
-        chip(c, tp, chip, pad + lw + 8 * s, yLabel, s, chipColor);
+        dayChip(c, tp, d, pad + lw + 8 * s, yLabel, s, p);
 
         // ── 큰 퍼센트 (오른쪽)
         float yMain = yLabel + (compact ? 25 * s : 31 * s);
@@ -144,11 +159,16 @@ final class Renderer {
         for (int i = 0; i < lunch.length; i++) {
             lunch[i] = showLunch && bi[i] >= Prefs.LUNCH_START && bi[i + 1] <= Prefs.LUNCH_END;
         }
-        float now;
-        switch (d.state) {
-            case TimeState.AFTER: now = d.end + 1; break;
-            case TimeState.WORK: now = d.nowMin; break;
-            default: now = d.start - 1; break;
+        float now = nowFor(d);
+        if (style == STYLE_BAR) {
+            float bh = compact ? 11 * s : Math.min(20 * s, Math.max(12 * s, free * 0.4f));
+            RectF r = new RectF(pad, barBottom - bh, W - pad, barBottom);
+            drawContinuousBar(c, tp, r, s, p, d, bi, showLunch, now, labelH);
+            return;
+        }
+        if (style == STYLE_SUN) {
+            drawSunPath(c, tp, new RectF(pad, yMain + 30 * s, W - pad, H - pad - labelH), s, p, d, bi, showLunch, now);
+            return;
         }
         float[] xs = segBar(c, bar, s, b, now, p, lunch, p.lunch, d.state == TimeState.WORK);
 
@@ -183,8 +203,272 @@ final class Renderer {
         }
     }
 
+    private static float nowFor(TimeState.Day d) {
+        switch (d.state) {
+            case TimeState.AFTER: return d.end + 1;
+            case TimeState.WORK: return d.nowMin;
+            default: return d.start - 1;
+        }
+    }
+
+    private static void dayChip(Canvas c, Paint tp, TimeState.Day d, float x, float yLabel, float s, Pal p) {
+        String chip;
+        int chipColor;
+        switch (d.state) {
+            case TimeState.WORK: chip = "근무 중"; chipColor = p.a1; break;
+            case TimeState.BEFORE: chip = "출근 전"; chipColor = p.sub; break;
+            case TimeState.AFTER: chip = "퇴근"; chipColor = p.done; break;
+            default: chip = "주말"; chipColor = p.lunch; break;
+        }
+        chip(c, tp, chip, x, yLabel, s, chipColor);
+    }
+
+    private static float tAt(TimeState.Day d, float min) {
+        return clamp((min - d.start) / (float) (d.end - d.start));
+    }
+
+    /** 모양 2: 하나로 이어진 막대 + 시간 눈금 */
+    private static void drawContinuousBar(Canvas c, Paint tp, RectF r, float s, Pal p, TimeState.Day d,
+                                          int[] bi, boolean showLunch, float now, float labelH) {
+        float rad = r.height() / 2f;
+        Path clip = new Path();
+        clip.addRoundRect(r, rad, rad, Path.Direction.CW);
+        Paint pt = new Paint(Paint.ANTI_ALIAS_FLAG);
+        pt.setColor(p.track);
+        c.drawRoundRect(r, rad, rad, pt);
+
+        c.save();
+        c.clipPath(clip);
+        float fx = r.left + r.width() * tAt(d, now);
+        if (fx > r.left) {
+            Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+            fill.setShader(new LinearGradient(r.left, 0, r.right, 0, p.a1, p.a2, Shader.TileMode.CLAMP));
+            c.drawRect(r.left, r.top, fx, r.bottom, fill);
+        }
+        if (showLunch && d.start < Prefs.LUNCH_END && d.end > Prefs.LUNCH_START) {
+            // 점심: 지난 부분은 진한 주황, 남은 부분은 옅은 주황
+            float lx0 = r.left + r.width() * tAt(d, Prefs.LUNCH_START);
+            float lx1 = r.left + r.width() * tAt(d, Prefs.LUNCH_END);
+            float mid = Math.max(lx0, Math.min(lx1, fx));
+            pt.setColor(p.lunch);
+            if (mid > lx0) c.drawRect(lx0, r.top, mid, r.bottom, pt);
+            pt.setColor(withAlpha(p.lunch, 0x55));
+            if (lx1 > mid) c.drawRect(mid, r.top, lx1, r.bottom, pt);
+        }
+        // 1시간 구분선
+        pt.setColor(withAlpha(p.bg, 0x99));
+        for (int i = 1; i < bi.length - 1; i++) {
+            float x = r.left + r.width() * tAt(d, bi[i]);
+            c.drawRect(x - 0.6f * s, r.top, x + 0.6f * s, r.bottom, pt);
+        }
+        c.restore();
+
+        if (d.state == TimeState.WORK) knob(c, fx, r.centerY(), Math.min(r.height() * 0.5f + 3 * s, 12 * s), s, p);
+
+        tp.setTextSize(10.5f * s);
+        tp.setTypeface(MEDIUM);
+        int n = bi.length - 1;
+        int step = Math.max(1, (int) Math.ceil((tp.measureText("18") + 8 * s) / (r.width() / n)));
+        for (int i = 0; i <= n; i++) {
+            if (!(i == 0 || i == n || (i % step == 0 && n - i >= step))) continue;
+            float x = r.left + r.width() * tAt(d, bi[i]);
+            String t = bi[i] % 60 == 0 ? String.valueOf(bi[i] / 60) : TimeState.hm(bi[i]);
+            Paint.Align al = i == 0 ? Paint.Align.LEFT : (i == n ? Paint.Align.RIGHT : Paint.Align.CENTER);
+            text(c, tp, t, x, r.bottom + labelH - 1 * s, 10.5f * s, bi[i] <= now ? p.text : p.sub, MEDIUM, al);
+        }
+    }
+
+    /** 모양 4: 해가 뜨고 지는 궤적 */
+    private static void drawSunPath(Canvas c, Paint tp, RectF area, float s, Pal p, TimeState.Day d,
+                                    int[] bi, boolean showLunch, float now) {
+        float sunR = Math.min(9 * s, area.height() * 0.18f);
+        float horizon = area.bottom - 2 * s;
+        float cx = area.centerX();
+        float rx = area.width() / 2f - sunR - 2 * s;
+        float ry = Math.max(8 * s, horizon - area.top - sunR);
+
+        // 지평선
+        Paint lp = new Paint(Paint.ANTI_ALIAS_FLAG);
+        lp.setColor(p.track);
+        lp.setStrokeWidth(1.5f * s);
+        c.drawLine(area.left, horizon, area.right, horizon, lp);
+
+        // 남은 길(점선)
+        Path full = sunArc(cx, horizon, rx, ry, 0f, 1f);
+        Paint dash = new Paint(Paint.ANTI_ALIAS_FLAG);
+        dash.setStyle(Paint.Style.STROKE);
+        dash.setStrokeCap(Paint.Cap.ROUND);
+        dash.setStrokeWidth(2.5f * s);
+        dash.setColor(p.sub);
+        dash.setAlpha(0x88);
+        dash.setPathEffect(new DashPathEffect(new float[]{0.1f, 6 * s}, 0));
+        c.drawPath(full, dash);
+
+        // 지나온 길
+        float t = tAt(d, now);
+        if (t > 0) {
+            Paint done = new Paint(Paint.ANTI_ALIAS_FLAG);
+            done.setStyle(Paint.Style.STROKE);
+            done.setStrokeCap(Paint.Cap.ROUND);
+            done.setStrokeWidth(3.5f * s);
+            done.setShader(new LinearGradient(cx - rx, 0, cx + rx, 0, p.a1, p.a2, Shader.TileMode.CLAMP));
+            c.drawPath(sunArc(cx, horizon, rx, ry, 0f, t), done);
+        }
+
+        // 점심 구간: 지난 부분 진한 주황, 남은 부분 옅은 주황
+        if (showLunch && d.start < Prefs.LUNCH_END && d.end > Prefs.LUNCH_START) {
+            float l0 = tAt(d, Prefs.LUNCH_START), l1 = tAt(d, Prefs.LUNCH_END);
+            float mid = Math.max(l0, Math.min(l1, t));
+            Paint lu = new Paint(Paint.ANTI_ALIAS_FLAG);
+            lu.setStyle(Paint.Style.STROKE);
+            lu.setStrokeCap(Paint.Cap.ROUND);
+            lu.setStrokeWidth(4.5f * s);
+            if (l1 > mid) {
+                lu.setColor(withAlpha(p.lunch, 0x66));
+                c.drawPath(sunArc(cx, horizon, rx, ry, mid, l1), lu);
+            }
+            if (mid > l0) {
+                lu.setColor(p.lunch);
+                c.drawPath(sunArc(cx, horizon, rx, ry, l0, mid), lu);
+            }
+        }
+
+        // 정시 눈금 점
+        Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
+        for (int i = 1; i < bi.length - 1; i++) {
+            float tt = tAt(d, bi[i]);
+            float[] pt = sunPoint(cx, horizon, rx, ry, tt);
+            dot.setColor(tt <= t ? p.bg : p.sub);
+            c.drawCircle(pt[0], pt[1], 1.6f * s, dot);
+        }
+
+        // 해
+        if (d.state != TimeState.WEEKEND) {
+            float[] sp = sunPoint(cx, horizon, rx, ry, t);
+            int sun = d.state == TimeState.AFTER ? 0xFFFF7A45 : 0xFFFFB238;
+            Paint glow = new Paint(Paint.ANTI_ALIAS_FLAG);
+            glow.setShader(new RadialGradient(sp[0], sp[1], sunR * 2.6f,
+                    withAlpha(sun, 0x66), withAlpha(sun, 0x00), Shader.TileMode.CLAMP));
+            c.drawCircle(sp[0], sp[1], sunR * 2.6f, glow);
+            Paint body = new Paint(Paint.ANTI_ALIAS_FLAG);
+            body.setColor(0xFFFFFFFF);
+            c.drawCircle(sp[0], sp[1], sunR + 1.5f * s, body);
+            body.setColor(sun);
+            c.drawCircle(sp[0], sp[1], sunR, body);
+        }
+
+        // 출근·퇴근 시각
+        float yl = horizon + 12 * s;
+        text(c, tp, TimeState.hm(d.start), area.left, yl, 10.5f * s, p.sub, MEDIUM, Paint.Align.LEFT);
+        text(c, tp, TimeState.hm(d.end), area.right, yl, 10.5f * s, p.sub, MEDIUM, Paint.Align.RIGHT);
+    }
+
+    private static float[] sunPoint(float cx, float horizon, float rx, float ry, float t) {
+        double th = Math.PI * (1 - t);
+        return new float[]{cx + rx * (float) Math.cos(th), horizon - ry * (float) Math.sin(th)};
+    }
+
+    private static Path sunArc(float cx, float horizon, float rx, float ry, float t0, float t1) {
+        Path path = new Path();
+        int steps = Math.max(2, (int) (60 * (t1 - t0)) + 2);
+        for (int i = 0; i <= steps; i++) {
+            float[] pt = sunPoint(cx, horizon, rx, ry, t0 + (t1 - t0) * i / steps);
+            if (i == 0) path.moveTo(pt[0], pt[1]); else path.lineTo(pt[0], pt[1]);
+        }
+        return path;
+    }
+
+    /** 모양 3: 원형 링 (오른쪽) + 글 (왼쪽) */
+    static void drawDayRing(Canvas c, int W, int H, float s, Pal p, TimeState.Day d, boolean showLunch) {
+        card(c, W, H, s, p);
+        Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG);
+        float pad = 16 * s;
+        float D = Math.min(H - 2 * pad, W * 0.42f);
+        float cx = W - pad - D / 2f, cy = H / 2f;
+        float sw = D * 0.12f;
+        RectF oval = new RectF(cx - D / 2f + sw / 2f, cy - D / 2f + sw / 2f, cx + D / 2f - sw / 2f, cy + D / 2f - sw / 2f);
+
+        Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+        ring.setStyle(Paint.Style.STROKE);
+        ring.setStrokeWidth(sw);
+        ring.setColor(p.track);
+        c.drawArc(oval, 0, 360, false, ring);
+
+        float now = nowFor(d);
+        float t = tAt(d, now);
+        float la0 = tAt(d, Prefs.LUNCH_START) * 360f, la1 = tAt(d, Prefs.LUNCH_END) * 360f;
+        boolean lunchOn = showLunch && d.start < Prefs.LUNCH_END && d.end > Prefs.LUNCH_START;
+        if (lunchOn) {
+            ring.setColor(withAlpha(p.lunch, 0x55));
+            c.drawArc(oval, -90 + la0, la1 - la0, false, ring);
+        }
+        if (t > 0) {
+            // 둥근 시작 끝(cap)이 그라데이션 끝색을 집지 않도록 cap 만큼 회전
+            float capDeg = (float) Math.toDegrees((sw / 2f) / (oval.width() / 2f));
+            float span = Math.min(1f, (t * 360f + 2 * capDeg) / 360f);
+            SweepGradient sg = new SweepGradient(cx, cy, new int[]{p.a1, p.a1, p.a2, p.a2},
+                    new float[]{0f, Math.min(span, 2 * capDeg / 360f), span, 1f});
+            Matrix m = new Matrix();
+            m.setRotate(-90 - capDeg, cx, cy);
+            sg.setLocalMatrix(m);
+            Paint prog = new Paint(Paint.ANTI_ALIAS_FLAG);
+            prog.setStyle(Paint.Style.STROKE);
+            prog.setStrokeWidth(sw);
+            prog.setStrokeCap(t < 1 ? Paint.Cap.ROUND : Paint.Cap.BUTT);
+            prog.setShader(sg);
+            c.drawArc(oval, -90, Math.max(1f, t * 360f), false, prog);
+        }
+        if (lunchOn && t * 360f > la0) {
+            ring.setColor(p.lunch);
+            c.drawArc(oval, -90 + la0, Math.min(t * 360f, la1) - la0, false, ring);
+        }
+        // 정시 구분선
+        int[] bi = TimeState.hourBoundaries(d.start, d.end);
+        Paint sep = new Paint(Paint.ANTI_ALIAS_FLAG);
+        sep.setColor(p.bg);
+        sep.setStrokeWidth(1.6f * s);
+        float r0 = oval.width() / 2f - sw / 2f - 0.5f, r1 = oval.width() / 2f + sw / 2f + 0.5f;
+        for (int i = 1; i < bi.length - 1; i++) {
+            double th = Math.toRadians(-90 + tAt(d, bi[i]) * 360f);
+            c.drawLine(cx + r0 * (float) Math.cos(th), cy + r0 * (float) Math.sin(th),
+                    cx + r1 * (float) Math.cos(th), cy + r1 * (float) Math.sin(th), sep);
+        }
+        if (d.state == TimeState.WORK) {
+            double th = Math.toRadians(-90 + t * 360f);
+            float rr = oval.width() / 2f;
+            knob(c, cx + rr * (float) Math.cos(th), cy + rr * (float) Math.sin(th), sw * 0.62f, s, p);
+        }
+        // 가운데 퍼센트
+        String pct = d.state == TimeState.WEEKEND ? "OFF" : Math.round(d.progress * 100) + "%";
+        gradientTextAt(c, pct, cx, cy + D * 0.09f, D * 0.25f, p, d.state == TimeState.AFTER, Paint.Align.CENTER);
+
+        // 왼쪽 글
+        float leftW = W - 2 * pad - D - 14 * s;
+        boolean compact = H < 125 * s;
+        float yLabel = pad + 12 * s;
+        text(c, tp, "오늘 근무", pad, yLabel, 13 * s, p.sub, MEDIUM, Paint.Align.LEFT);
+        dayChip(c, tp, d, pad + tp.measureText("오늘 근무") + 8 * s, yLabel, s, p);
+        float yMain = yLabel + (compact ? 26 * s : 34 * s);
+        fitText(c, tp, mainDayText(d), pad, yMain, compact ? 16 * s : 19 * s, 11 * s, leftW, p.text, BOLD);
+        if (!compact) {
+            text(c, tp, TimeState.hm(d.start) + " – " + TimeState.hm(d.end), pad, yMain + 22 * s, 12 * s, p.sub, REGULAR, Paint.Align.LEFT);
+            text(c, tp, "지금 " + TimeState.hm((int) d.nowMin), pad, yMain + 40 * s, 12 * s, p.sub, REGULAR, Paint.Align.LEFT);
+        }
+    }
+
+    private static void knob(Canvas c, float x, float y, float R, float s, Pal p) {
+        Paint kp = new Paint(Paint.ANTI_ALIAS_FLAG);
+        kp.setColor(0xFFFFFFFF);
+        kp.setShadowLayer(3 * s, 0, 1 * s, 0x40000000);
+        c.drawCircle(x, y, R, kp);
+        kp.clearShadowLayer();
+        kp.setColor(p.a1);
+        c.drawCircle(x, y, R * 0.45f, kp);
+    }
+
     // ------------------------------------------------------------------ 1년 위젯
-    static void drawYear(Canvas c, int W, int H, float s, Pal p, TimeState.Year y) {
+    static void drawYear(Canvas c, int W, int H, float s, Pal p, TimeState.Year y, CellSource src) {
+        if (src != null && drawYearPhoto(c, W, H, s, p, y, src)) return;
         card(c, W, H, s, p);
         Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG);
         float pad = 16 * s;
@@ -264,6 +548,93 @@ final class Renderer {
         }
     }
 
+    /**
+     * 사진 모드: 사진의 주된 부분을 365(366)개 픽셀로 바꿔, 지난 날만큼 색이 채워집니다.
+     * 왼쪽→오른쪽, 위→아래 순서로 하루씩 흘러갑니다.
+     * @return 그렸으면 true (사진을 못 읽으면 false → 점 모드로 대체)
+     */
+    private static boolean drawYearPhoto(Canvas c, int W, int H, float s, Pal p, TimeState.Year y, CellSource src) {
+        float pad = 16 * s;
+        boolean side = W / (float) H > 1.45f;     // 가로로 넓으면 글 왼쪽, 모자이크 오른쪽
+        RectF area;
+        Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG);
+        String pct = String.format(Locale.KOREA, "%.1f%%", y.progress * 100);
+        String label = y.year + "년";
+        String dchip = y.remainDays == 0 ? "D-DAY" : "D-" + y.remainDays;
+
+        if (side) {
+            float leftW = Math.max(118 * s, Math.min(W * 0.40f, 170 * s));
+            area = new RectF(pad + leftW + 10 * s, pad, W - pad, H - pad);
+            if (!fitsGrid(y.daysInYear, area, s)) return false;
+            card(c, W, H, s, p);
+            float yLabel = pad + 12 * s;
+            text(c, tp, label, pad, yLabel, 13 * s, p.sub, MEDIUM, Paint.Align.LEFT);
+            chip(c, tp, dchip, pad + tp.measureText(label) + 8 * s, yLabel, s, p.a1);
+            Paint pp = new Paint(Paint.ANTI_ALIAS_FLAG);
+            pp.setTypeface(BOLD);
+            float ps = 34 * s;
+            pp.setTextSize(ps);
+            while (ps > 18 * s && pp.measureText(pct) > leftW) { ps -= s; pp.setTextSize(ps); }
+            boolean compact = H < 125 * s;
+            float yPct = yLabel + ps + (compact ? 4 * s : 10 * s);
+            gradientTextAt(c, pct, pad, yPct, ps, p, false, Paint.Align.LEFT);
+            String main = y.remainDays == 0 ? "마지막 날" : y.remainDays + "일 남음";
+            fitText(c, tp, main, pad, yPct + 24 * s, 17 * s, 11 * s, leftW, p.text, BOLD);
+            if (!compact) {
+                text(c, tp, (y.dayIndex + 1) + "번째 날 · " + y.week + "주차", pad, yPct + 44 * s,
+                        12 * s, p.sub, REGULAR, Paint.Align.LEFT);
+            }
+        } else {
+            boolean compact = H < 135 * s;
+            float yLabel = pad + 12 * s;
+            float yMain = yLabel + (compact ? 25 * s : 31 * s);
+            area = new RectF(pad, yMain + 12 * s, W - pad, H - pad);
+            if (!fitsGrid(y.daysInYear, area, s)) return false;
+            card(c, W, H, s, p);
+            text(c, tp, label, pad, yLabel, 13 * s, p.sub, MEDIUM, Paint.Align.LEFT);
+            chip(c, tp, dchip, pad + tp.measureText(label) + 8 * s, yLabel, s, p.a1);
+            float pw = gradientText(c, pct, W - pad, yMain, compact ? 27 * s : 34 * s, p, false);
+            String main = y.remainDays == 0 ? "올해 마지막 날이에요" : "올해 " + y.remainDays + "일 남았어요";
+            fitText(c, tp, main, pad, yMain, compact ? 16 * s : 19 * s, 12 * s, W - 2 * pad - pw - 10 * s, p.text, BOLD);
+        }
+
+        int[] g = PhotoMath.grid(y.daysInYear, area.width(), area.height());
+        int cols = g[0], rows = g[1];
+        int[] cells = src.cells(cols, rows);
+        if (cells == null) return false;
+
+        float cell = Math.min(area.width() / cols, area.height() / rows);
+        float left = area.left + (area.width() - cell * cols) / 2f;
+        float top = area.top + (area.height() - cell * rows) / 2f;
+        float dot = cell * 0.88f, rr = dot * 0.22f, off = (cell - dot) / 2f;
+        Paint dp = new Paint(Paint.ANTI_ALIAS_FLAG);
+        RectF r = new RectF();
+        for (int day = 0; day < y.daysInYear; day++) {
+            int col = day % cols, row = day / cols;
+            float x = left + col * cell + off, yy = top + row * cell + off;
+            r.set(x, yy, x + dot, yy + dot);
+            dp.setColor(PhotoMath.dayColor(cells[day], day, y.dayIndex, p.track));
+            if (day == y.dayIndex) {
+                r.inset(-off, -off);
+                c.drawRoundRect(r, rr, rr, dp);
+                Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+                ring.setStyle(Paint.Style.STROKE);
+                ring.setStrokeWidth(Math.max(1.2f * s, cell * 0.14f));
+                ring.setColor(p.today);
+                c.drawRoundRect(r, rr, rr, ring);
+            } else {
+                c.drawRoundRect(r, rr, rr, dp);
+            }
+        }
+        return true;
+    }
+
+    private static boolean fitsGrid(int n, RectF area, float s) {
+        if (area.width() <= 0 || area.height() <= 0) return false;
+        int[] g = PhotoMath.grid(n, area.width(), area.height());
+        return Math.min(area.width() / g[0], area.height() / g[1]) >= 2.5f * s;
+    }
+
     /** 위젯이 너무 납작할 때: 12개월 막대로 대체 */
     private static void drawMonthBars(Canvas c, Paint tp, float s, Pal p, TimeState.Year y, RectF bar) {
         float[] b = new float[13];
@@ -323,15 +694,7 @@ final class Renderer {
 
         // 현재 위치 손잡이
         if (knob && knobX >= 0) {
-            float cy = area.centerY();
-            float R = Math.min(area.height() * 0.5f + 3 * s, 13 * s);
-            Paint kp = new Paint(Paint.ANTI_ALIAS_FLAG);
-            kp.setColor(0xFFFFFFFF);
-            kp.setShadowLayer(3 * s, 0, 1 * s, 0x40000000);
-            c.drawCircle(knobX, cy, R, kp);
-            kp.clearShadowLayer();
-            kp.setColor(p.a1);
-            c.drawCircle(knobX, cy, R * 0.45f, kp);
+            knob(c, knobX, area.centerY(), Math.min(area.height() * 0.5f + 3 * s, 13 * s), s, p);
         }
         return xs;
     }
@@ -358,17 +721,23 @@ final class Renderer {
 
     /** 오른쪽 정렬 그라데이션 숫자. @return 너비 */
     private static float gradientText(Canvas c, String t, float right, float baseline, float size, Pal p, boolean done) {
+        return gradientTextAt(c, t, right, baseline, size, p, done, Paint.Align.RIGHT);
+    }
+
+    private static float gradientTextAt(Canvas c, String t, float x, float baseline, float size, Pal p,
+                                        boolean done, Paint.Align al) {
         Paint pp = new Paint(Paint.ANTI_ALIAS_FLAG);
         pp.setTypeface(BOLD);
         pp.setTextSize(size);
-        pp.setTextAlign(Paint.Align.RIGHT);
+        pp.setTextAlign(al);
         float w = pp.measureText(t);
+        float x0 = al == Paint.Align.RIGHT ? x - w : (al == Paint.Align.CENTER ? x - w / 2f : x);
         if (done) {
             pp.setColor(p.done);
         } else {
-            pp.setShader(new LinearGradient(right - w, 0, right, 0, p.a1, p.a2, Shader.TileMode.CLAMP));
+            pp.setShader(new LinearGradient(x0, 0, x0 + w, 0, p.a1, p.a2, Shader.TileMode.CLAMP));
         }
-        c.drawText(t, right, baseline, pp);
+        c.drawText(t, x, baseline, pp);
         return w;
     }
 

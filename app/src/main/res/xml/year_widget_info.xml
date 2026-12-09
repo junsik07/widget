@@ -11,4 +11,4 @@
     android:initialLayout="@layout/widget_image"
     android:previewImage="@drawable/preview_year"
     android:description="@string/year_widget_desc"
-    android:widgetCategory="home_screen" />
+    android:widgetCategory="home_screen|keyguard" />
